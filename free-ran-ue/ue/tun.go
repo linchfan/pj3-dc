@@ -1,6 +1,7 @@
 package ue
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 
@@ -25,7 +26,7 @@ func bringUpUeTunnelDevice(ueTunnelDeviceName string, ip string) (*water.Interfa
 
 	for _, cmd := range cmds {
 		if err := exec.Command(cmd[0], cmd[1:]...).Run(); err != nil {
-			return nil, fmt.Errorf("error bringing up tunnel device: %v", err)
+			return nil, errors.Join(fmt.Errorf("error bringing up tunnel device: %w", err), tun.Close())
 		}
 	}
 

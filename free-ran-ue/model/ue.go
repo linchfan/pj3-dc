@@ -14,6 +14,7 @@ type UeIE struct {
 
 	RanControlPlanePort int `yaml:"ranControlPlanePort" valid:"required"`
 	RanDataPlanePort    int `yaml:"ranDataPlanePort" valid:"required"`
+	RanDataPlanePort2   int `yaml:"ranDataPlanePort2"`
 
 	PlmnId PlmnIdIE `yaml:"plmnId" valid:"required"`
 	Msin   string   `yaml:"msin" valid:"required"`
@@ -29,6 +30,7 @@ type UeIE struct {
 	Nrdc NrdcIE `yaml:"nrdc"`
 
 	UeTunnelDevice    string `yaml:"ueTunnelDevice" valid:"required"`
+	UeTunnelDevice2   string `yaml:"-"`
 	IgnoreSetupTunnel bool   `yaml:"ignoreSetupTunnel" valid:"required"`
 }
 

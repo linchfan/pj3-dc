@@ -105,6 +105,7 @@ func ueFunc(cmd *cobra.Command, args []string) {
 
 			ueConfigCopy := ueConfig
 			updateUeConfig(&ueConfigCopy, baseMsinInt, baseUeTunnelDevice, index, len(ueConfig.Ue.Msin))
+			ueConfigCopy.Ue.UeTunnelDevice2 = fmt.Sprintf("%s%d", baseUeTunnelDevice, index+num)
 
 			logger := logger.NewUeLogger(loggergoUtil.LogLevelString(ueConfigCopy.Logger.Level), "", true)
 			ue := ue.NewUe(&ueConfigCopy, &logger)
