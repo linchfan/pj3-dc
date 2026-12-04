@@ -1,9 +1,13 @@
 package gnb
 
 import (
+	"bufio"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"time"
 
@@ -59,14 +63,33 @@ func (x *XnPdu) Unmarshal(data []byte) error {
 	return nil
 }
 
-func xnInterfaceProcessor(conn net.Conn, g *Gnb) {
+func xnInterfaceProcessor(ctx context.Context, conn net.Conn, g *Gnb) {
 	defer func() { _ = conn.Close() }()
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if err := conn.SetDeadline(time.Now().Add(xnSessionTimeout)); err != nil {
 		g.XnLog.Warnf("Error setting XN deadline: %v", err)
 		return
 	}
+	reader := bufio.NewReader(conn)
+	marker, err := reader.Peek(len(xnSessionMarker))
+	if err != nil {
+		g.XnLog.Warnf("Error reading Xn prefix: %v", err)
+		return
+	}
+	if string(marker) == xnSessionMarker {
+		peer, ok := conn.RemoteAddr().(*net.TCPAddr)
+		if !ok {
+			g.XnLog.Warnln("Missing TCP peer address for Xn session")
+			return
+		}
+		if err := g.serveXnSession(ctx, conn, reader, peer.AddrPort().Addr(), xnBindingTimeout); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
+			g.XnLog.Warnf("Xn session ended: %v", err)
+		}
+		return
+	}
 	buffer := make([]byte, 4096)
-	n, err := conn.Read(buffer)
+	n, err := reader.Read(buffer)
 	if err != nil {
 		g.XnLog.Warnf("Error reading XN packet: %v", err)
 		return

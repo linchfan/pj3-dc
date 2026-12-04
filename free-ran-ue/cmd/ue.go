@@ -130,6 +130,9 @@ func ueFunc(cmd *cobra.Command, args []string) {
 	for err := range errChan {
 		loggergo.Error("UE", err.Error())
 	}
+	if len(ues) == 0 {
+		return
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

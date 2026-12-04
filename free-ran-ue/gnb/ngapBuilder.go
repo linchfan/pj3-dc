@@ -175,7 +175,23 @@ func getNgapInitialContextSetupResponse(amfUeNgapId, ranUeNgapId int64) ([]byte,
 }
 
 func buildPduSessionResourceSetupResponseTransfer(dlTeid []byte, ranN3Ip string, qosId int64, nrdcIndicator bool, qosFlowPerTNLInformationItem ie.QosFlowPerTNLInformationItem) ie.PDUSessionResourceSetupResponseTransfer {
-	transferMessage := ie.PDUSessionResourceSetupResponseTransfer{
+	transfer := buildPrimarySetupResponseTransfer(dlTeid, ranN3Ip, []int64{qosId})
+	if nrdcIndicator {
+		if gtpTunnel, ok := qosFlowPerTNLInformationItem.QosFlowPerTNLInformation.UPTransportLayerInformation.Choice.(*ie.GTPTunnel); ok && gtpTunnel.GTPTEID != nil && gtpTunnel.GTPTEID.Value != nil {
+			transfer.AdditionalDLQosFlowPerTNLInformation = &ie.QosFlowPerTNLInformationList{
+				List: []ie.QosFlowPerTNLInformationItem{qosFlowPerTNLInformationItem},
+			}
+		}
+	}
+	return transfer
+}
+
+func buildPrimarySetupResponseTransfer(dlTeid []byte, ranN3Ip string, qfis []int64) ie.PDUSessionResourceSetupResponseTransfer {
+	flows := ie.AssociatedQosFlowList{List: make([]ie.AssociatedQosFlowItem, 0, len(qfis))}
+	for _, qfi := range qfis {
+		flows.List = append(flows.List, ie.AssociatedQosFlowItem{QosFlowIdentifier: &ie.QosFlowIdentifier{Value: qfi}})
+	}
+	return ie.PDUSessionResourceSetupResponseTransfer{
 		DLQosFlowPerTNLInformation: &ie.QosFlowPerTNLInformation{
 			UPTransportLayerInformation: &ie.UPTransportLayerInformation{
 				Choice: &ie.GTPTunnel{
@@ -187,27 +203,10 @@ func buildPduSessionResourceSetupResponseTransfer(dlTeid []byte, ranN3Ip string,
 					},
 				},
 			},
-			AssociatedQosFlowList: &ie.AssociatedQosFlowList{
-				List: []ie.AssociatedQosFlowItem{
-					{
-						QosFlowIdentifier: &ie.QosFlowIdentifier{
-							Value: qosId,
-						},
-					},
-				},
-			},
+			AssociatedQosFlowList: &flows,
 		},
 	}
 
-	if nrdcIndicator {
-		if gtpTunnel, ok := qosFlowPerTNLInformationItem.QosFlowPerTNLInformation.UPTransportLayerInformation.Choice.(*ie.GTPTunnel); ok && gtpTunnel.GTPTEID != nil && gtpTunnel.GTPTEID.Value != nil {
-			transferMessage.AdditionalDLQosFlowPerTNLInformation = &ie.QosFlowPerTNLInformationList{
-				List: []ie.QosFlowPerTNLInformationItem{qosFlowPerTNLInformationItem},
-			}
-		}
-	}
-
-	return transferMessage
 }
 
 func getPduSessionResourceSetupResponseTransfer(dlTeid []byte, ranN3Ip string, qosId int64, nrdcIndicator bool, qosFlowPerTNLInformationItem ie.QosFlowPerTNLInformationItem) ([]byte, error) {
@@ -244,6 +243,25 @@ func buildPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId
 
 func getPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId int64, pduSessionResourceSetupResponseTransferMessage []byte) ([]byte, error) {
 	return buildPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId, pduSessionResourceSetupResponseTransferMessage).MarshalBinary()
+}
+
+func getPduSessionResourceSetupFailure(amfID, ranID, sessionID int64, cause *ie.Cause) ([]byte, error) {
+	encoded, err := ie.MarshalBinary(&ie.PDUSessionResourceSetupUnsuccessfulTransfer{Cause: cause})
+	if err != nil {
+		return nil, err
+	}
+	transfer := aper.OctetString(encoded)
+	msg := message.PDUSessionResourceSetupResponse{
+		AMFUENGAPID: &ie.AMFUENGAPID{Value: amfID},
+		RANUENGAPID: &ie.RANUENGAPID{Value: ranID},
+		PDUSessionResourceFailedToSetupListSURes: &ie.PDUSessionResourceFailedToSetupListSURes{
+			List: []ie.PDUSessionResourceFailedToSetupItemSURes{{
+				PDUSessionID: &ie.PDUSessionID{Value: sessionID},
+				PDUSessionResourceSetupUnsuccessfulTransfer: &transfer,
+			}},
+		},
+	}
+	return msg.MarshalBinary()
 }
 
 func buildNgapUeContextReleaseCompleteMessage(amfUeNgapId, ranUeNgapId int64, pduSessionIdList []int64, plmnId ie.PLMNIdentity, tai ie.TAI, gnbId []byte) *message.UEContextReleaseComplete {

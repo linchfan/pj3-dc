@@ -1,30 +1,160 @@
 package gnb
 
 import (
+	"context"
 	"encoding/hex"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/free-ran-ue/free-ran-ue/v2/logger"
+	"github.com/free-ran-ue/free-ran-ue/v2/model"
 	"github.com/free5gc/ngap/aper"
 	"github.com/free5gc/ngap/ie"
 	"github.com/free5gc/ngap/message"
 	"github.com/stretchr/testify/require"
 )
 
+func TestPrepareUeSessionsByMode(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		staticNrdc bool
+		secondPort int
+		mode       model.PduSessionMode
+		count      int
+	}{
+		{"single RAN", false, 31416, model.SingleRAN, 2},
+		{"dual RAN", true, 31416, model.DualRAN, 2},
+		{"legacy NR-DC", true, 0, model.LegacyNRDC, 1},
+		{"single session without NR-DC", false, 0, model.SingleRAN, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := Gnb{
+				sessionMode:          model.SelectPduSessionMode(tc.staticNrdc, tc.secondPort),
+				ranDataPlanePort2:    tc.secondPort,
+				ranDataPlaneServer:   &net.UDPConn{},
+				teidGenerator:        NewTeidGenerator(),
+				ranUeNgapIdGenerator: NewRanUeNgapIdGenerator(),
+				xnInterface:          xnInterface{xnDialIp: "10.0.1.4", xnDialPort: 31415},
+			}
+			if tc.mode == model.SingleRAN && tc.count == 2 {
+				g.ranDataPlaneServer2 = &net.UDPConn{}
+			}
+			ue := NewRanUe(nil, g.ranUeNgapIdGenerator)
+			require.Equal(t, tc.mode, g.sessionMode)
+			sessions, err := g.prepareUeSessions(ue)
+			require.NoError(t, err)
+			require.Len(t, sessions, tc.count)
+			require.Same(t, sessions[0], ue.session(4))
+			require.Same(t, g.ranDataPlaneServer, sessions[0].local.listener)
+			require.Empty(t, sessions[0].secondary)
+
+			switch tc.mode {
+			case model.DualRAN:
+				require.Nil(t, g.ranDataPlaneServer2)
+				require.Same(t, sessions[1], ue.session(5))
+				require.Nil(t, sessions[1].local)
+				require.Equal(t, "10.0.1.4:31415", sessions[1].secondary)
+				require.Equal(t, []byte{0, 0, 0, 2}, g.teidGenerator.AllocateTeid())
+			case model.SingleRAN:
+				if tc.count == 2 {
+					require.Same(t, g.ranDataPlaneServer2, ue.session(5).local.listener)
+					require.Empty(t, ue.session(5).secondary)
+				}
+			case model.LegacyNRDC:
+				require.Nil(t, ue.session(5))
+			}
+			g.releaseRanUe(ue)
+		})
+	}
+}
+
+func TestRemoteSessionSetupCancellationAndRelease(t *testing.T) {
+	g := Gnb{teidGenerator: NewTeidGenerator(), ranUeNgapIdGenerator: NewRanUeNgapIdGenerator()}
+	ue := NewRanUe(nil, g.ranUeNgapIdGenerator)
+	local, err := ue.addSession(4, g.teidGenerator, nil, "")
+	require.NoError(t, err)
+	remote, err := ue.addSession(5, nil, nil, "10.0.1.4:31415")
+	require.NoError(t, err)
+	_, err = ue.addSession(5, nil, nil, remote.secondary)
+	require.ErrorContains(t, err, "already exists")
+	require.True(t, local.startSetup())
+	require.True(t, local.markEstablished())
+	require.False(t, remote.startSetup())
+	require.NoError(t, remote.setAttachment(t.Context(), model.NewAttachID()))
+	require.True(t, remote.startSetup())
+	require.False(t, remote.startSetup())
+	require.ErrorContains(t, remote.setAttachment(t.Context(), model.NewAttachID()), "duplicate")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, g.processUePduSessionEstablishment(ctx, ue, remote), context.Canceled)
+	require.False(t, remote.markEstablished())
+	require.False(t, remote.startSetup())
+	require.Equal(t, []int64{4}, ue.n3ResourcesToDeactivate())
+	require.False(t, local.local.closed)
+
+	g.releaseRanUe(ue)
+	g.releaseRanUe(ue)
+	require.True(t, local.local.closed)
+	require.Equal(t, sessionReleased, remote.state)
+	require.False(t, remote.markEstablished())
+	require.Nil(t, ue.session(5))
+	require.Equal(t, local.local.GetDlTeid(), g.teidGenerator.AllocateTeid())
+}
+
+func TestWrongRemoteSessionMetadataStopsBeforeN2(t *testing.T) {
+	log := logger.NewGnbLogger("error", "", true)
+	g := Gnb{GnbLogger: &log, sessionMode: model.DualRAN}
+	ran, peer := net.Pipe()
+	t.Cleanup(func() { _ = ran.Close() })
+	t.Cleanup(func() { _ = peer.Close() })
+	require.NoError(t, peer.SetWriteDeadline(time.Now().Add(time.Second)))
+	ue := NewRanUe(ran, NewRanUeNgapIdGenerator())
+	remote, err := ue.addSession(5, nil, nil, "10.0.1.4:31415")
+	require.NoError(t, err)
+
+	result := make(chan error, 1)
+	go func() { result <- g.processUePduSessionEstablishment(t.Context(), ue, remote) }()
+	frame, err := model.FrameN1Attachment(4, model.NewAttachID(), []byte{0x7e})
+	require.NoError(t, err)
+	_, err = peer.Write(frame[:24]) // Master rejects the header without consuming the NAS body.
+	require.NoError(t, err)
+	err = <-result
+	require.ErrorIs(t, err, errInvalidSessionAttachment)
+	require.ErrorContains(t, err, "N1 attachment session ID 4, expected 5")
+	require.Empty(t, ue.n3ResourcesToDeactivate())
+	require.False(t, remote.startSetup())
+	require.ErrorContains(t, g.processUePduSessionModifyIndication(ue), "unavailable in Dual RAN mode")
+}
+
+func TestGnbRejectsInvalidSessionEndpoints(t *testing.T) {
+	g := Gnb{
+		sessionMode: model.DualRAN, ranDataPlaneIp: "10.0.2.3",
+		ranDataPlanePort: 31414, ranDataPlanePort2: 31416,
+	}
+	require.ErrorContains(t, g.Start(t.Context()), "staticNrdc requires xnInterface.enable")
+	g.xnInterface = xnInterface{enable: true, xnListenIp: "10.0.1.2", xnListenPort: 31415}
+	require.ErrorContains(t, g.Start(t.Context()), "invalid xnDialIp")
+	g.xnDialIp = "10.0.1.4"
+	require.ErrorContains(t, g.Start(t.Context()), "invalid xnDialPort")
+	g.sessionMode = model.SingleRAN
+	g.ranDataPlanePort2 = g.ranDataPlanePort
+	require.ErrorContains(t, g.Start(t.Context()), "ranDataPlanePort2 must differ")
+}
+
 func TestRanSessionLookupAndRelease(t *testing.T) {
 	g := Gnb{teidGenerator: NewTeidGenerator(), ranUeNgapIdGenerator: NewRanUeNgapIdGenerator()}
 	ue := NewRanUe(nil, g.ranUeNgapIdGenerator)
 	g.ranUeConns.Store(ue.GetRanUeId(), ue)
 	imsi := ue.GetMobileIdentityIMSI()
-	first, err := ue.addSession(4, g.teidGenerator, nil)
+	first, err := ue.addSession(4, g.teidGenerator, nil, "")
 	require.NoError(t, err)
-	second, err := ue.addSession(5, g.teidGenerator, nil)
+	second, err := ue.addSession(5, g.teidGenerator, nil, "")
 	require.NoError(t, err)
-	_, err = ue.addSession(4, g.teidGenerator, nil)
+	_, err = ue.addSession(4, g.teidGenerator, nil, "")
 	require.Error(t, err)
-	require.NotEqual(t, first.GetDlTeid(), second.GetDlTeid())
+	require.NotEqual(t, first.local.GetDlTeid(), second.local.GetDlTeid())
 
 	require.Same(t, first, ue.sessionForSetupItem(ie.PDUSessionResourceSetupItemSUReq{PDUSessionID: &ie.PDUSessionID{Value: 4}}))
 	require.Same(t, second, ue.sessionForSetupItem(ie.PDUSessionResourceSetupItemSUReq{PDUSessionID: &ie.PDUSessionID{Value: 5}}))
@@ -32,26 +162,26 @@ func TestRanSessionLookupAndRelease(t *testing.T) {
 	require.Nil(t, ue.session(6))
 	require.True(t, first.startSetup())
 	require.False(t, first.startSetup())
-	first.established = true
-	require.Equal(t, []int64{4}, ue.establishedSessionIDs())
+	require.True(t, first.markEstablished())
+	require.Equal(t, []int64{4}, ue.n3ResourcesToDeactivate())
 
 	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 31000}
-	g.publishDataPlane(imsi, first)
-	require.True(t, g.bindDataPlane(imsi, peer, first))
-	g.publishDataPlane(imsi, second)
-	g.releaseDataPlane(imsi, first)
-	g.releaseDataPlane(imsi, first)
-	_, found := g.dataPlaneByTEID.Load(hex.EncodeToString(first.GetDlTeid()))
+	g.publishDataPlane(imsi, first.local)
+	require.True(t, g.bindDataPlane(imsi, peer, first.local))
+	g.publishDataPlane(imsi, second.local)
+	g.releaseDataPlane(imsi, first.local)
+	g.releaseDataPlane(imsi, first.local)
+	_, found := g.dataPlaneByTEID.Load(hex.EncodeToString(first.local.GetDlTeid()))
 	require.False(t, found)
 	value, found := g.pendingBindings.Load(pendingBinding{nil, imsi})
 	require.True(t, found)
-	require.Same(t, second, value)
-	require.False(t, g.bindDataPlane(imsi, peer, first))
-	require.True(t, g.bindDataPlane(imsi, peer, second))
-	g.releaseDataPlane(imsi, first)
+	require.Same(t, second.local, value)
+	require.False(t, g.bindDataPlane(imsi, peer, first.local))
+	require.True(t, g.bindDataPlane(imsi, peer, second.local))
+	g.releaseDataPlane(imsi, first.local)
 	value, found = g.dataPlaneByPeer.Load(udpPeer{nil, peer.AddrPort()})
 	require.True(t, found)
-	require.Same(t, second, value)
+	require.Same(t, second.local, value)
 
 	g.releaseRanUe(ue)
 	g.releaseRanUe(ue)
@@ -61,11 +191,11 @@ func TestRanSessionLookupAndRelease(t *testing.T) {
 	require.False(t, found)
 	_, found = g.dataPlaneByPeer.Load(udpPeer{nil, peer.AddrPort()})
 	require.False(t, found)
-	_, found = g.dataPlaneByTEID.Load(hex.EncodeToString(second.GetDlTeid()))
+	_, found = g.dataPlaneByTEID.Load(hex.EncodeToString(second.local.GetDlTeid()))
 	require.False(t, found)
 	require.Nil(t, ue.session(5))
-	require.Equal(t, first.GetDlTeid(), g.teidGenerator.AllocateTeid())
-	require.Equal(t, second.GetDlTeid(), g.teidGenerator.AllocateTeid())
+	require.Equal(t, first.local.GetDlTeid(), g.teidGenerator.AllocateTeid())
+	require.Equal(t, second.local.GetDlTeid(), g.teidGenerator.AllocateTeid())
 	require.Equal(t, ue.GetRanUeId(), g.ranUeNgapIdGenerator.AllocateRanUeId())
 }
 
@@ -84,9 +214,9 @@ func TestDataPlaneRoutesRANSessionsAndLegacyXn(t *testing.T) {
 	}
 	listener, listener2 := bindUDP(t), bindUDP(t)
 	ue := NewRanUe(nil, g.ranUeNgapIdGenerator)
-	first, err := ue.addSession(4, g.teidGenerator, listener)
+	first, err := ue.addSession(4, g.teidGenerator, listener, "")
 	require.NoError(t, err)
-	second, err := ue.addSession(5, g.teidGenerator, listener2)
+	second, err := ue.addSession(5, g.teidGenerator, listener2, "")
 	require.NoError(t, err)
 	xn := NewXnUe("imsi-secondary-test", g.teidGenerator.AllocateTeid(), listener)
 	sharedPeer, xnPeer := bindUDP(t), bindUDP(t)
@@ -96,8 +226,8 @@ func TestDataPlaneRoutesRANSessionsAndLegacyXn(t *testing.T) {
 		imsi string
 		ul   []byte
 	}{
-		{first, sharedPeer, ue.GetMobileIdentityIMSI(), []byte{0, 0, 0, 11}},
-		{second, sharedPeer, ue.GetMobileIdentityIMSI(), []byte{0, 0, 0, 22}},
+		{first.local, sharedPeer, ue.GetMobileIdentityIMSI(), []byte{0, 0, 0, 11}},
+		{second.local, sharedPeer, ue.GetMobileIdentityIMSI(), []byte{0, 0, 0, 22}},
 		{xn, xnPeer, xn.GetIMSI(), []byte{0, 0, 0, 33}},
 	}
 	for _, target := range targets {
@@ -133,12 +263,12 @@ func TestDataPlaneRoutesRANSessionsAndLegacyXn(t *testing.T) {
 		require.Equal(t, plane.listener.LocalAddr().String(), source.String())
 		require.Equal(t, payload, buffer[:n])
 	}
-	g.releaseDataPlane(ue.GetMobileIdentityIMSI(), first)
+	g.releaseDataPlane(ue.GetMobileIdentityIMSI(), first.local)
 	_, found := g.dataPlaneByPeer.Load(udpPeer{listener, sharedPeer.LocalAddr().(*net.UDPAddr).AddrPort()})
 	require.False(t, found)
 	active, found := g.dataPlaneByPeer.Load(udpPeer{listener2, sharedPeer.LocalAddr().(*net.UDPAddr).AddrPort()})
 	require.True(t, found)
-	require.Same(t, second, active)
+	require.Same(t, second.local, active)
 	g.releaseRanUe(ue)
 	g.releaseDataPlane(xn.GetIMSI(), xn)
 }
@@ -175,30 +305,6 @@ func TestDataPlaneReleaseDuringBind(t *testing.T) {
 	g.releaseDataPlane(imsi, replacement)
 }
 
-func TestN1RemainsOpenForDeregistrationAccept(t *testing.T) {
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	defer func() { _ = listener.Close() }()
-	ue, err := net.DialTCP("tcp4", nil, listener.Addr().(*net.TCPAddr))
-	require.NoError(t, err)
-	ran, err := listener.AcceptTCP()
-	require.NoError(t, err)
-	defer func() { _ = ran.Close() }()
-	defer func() { _ = ue.Close() }()
-
-	result := make(chan error, 1)
-	go func() { result <- waitForUeClose(ran) }()
-	go func() { _, _ = ran.Write([]byte{0x46}) }()
-
-	require.NoError(t, ue.SetReadDeadline(time.Now().Add(time.Second)))
-	var reply [1]byte
-	_, err = ue.Read(reply[:])
-	require.NoError(t, err)
-	require.Equal(t, byte(0x46), reply[0])
-	require.NoError(t, ue.Close())
-	require.NoError(t, <-result)
-}
-
 func TestRepublishingBoundDataPlaneKeepsPeer(t *testing.T) {
 	g := Gnb{teidGenerator: NewTeidGenerator()}
 	imsi := "imsi-test"
@@ -215,9 +321,9 @@ func TestRepublishingBoundDataPlaneKeepsPeer(t *testing.T) {
 }
 
 func TestInitialSetupRequiresNASBeforePublishingTunnel(t *testing.T) {
-	session := &ranPduSession{id: 4}
+	session := &ranPduSession{state: sessionSettingUp, id: 4, local: &ranDataPlane{}}
 	require.ErrorContains(t, setupPduSessionResource(nil, nil, session, ie.PDUSessionResourceSetupItemSUReq{}, nil), "missing NAS PDU")
-	require.Empty(t, session.ulTeid)
+	require.Empty(t, session.local.ulTeid)
 }
 
 func TestLegacyXnSetupUsesSession4Transfer(t *testing.T) {

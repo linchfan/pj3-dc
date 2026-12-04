@@ -50,16 +50,18 @@ type pduSessionEstablishmentAccept struct {
 	sd      [3]uint8
 }
 
-type dcRanDataPlane struct {
-	ip   string
-	port int
+type udpEndpoint struct {
+	ip      string
+	port    int
+	localIP string
 }
 
 type pduSessionContext struct {
-	id      uint8
-	ranPort int
-	request pduSession
-	accept  pduSessionEstablishmentAccept
+	id       uint8
+	endpoint udpEndpoint
+	attachID model.AttachID
+	request  pduSession
+	accept   pduSessionEstablishmentAccept
 
 	tunName     string
 	tun         io.ReadWriteCloser
@@ -71,17 +73,13 @@ type pduSessionContext struct {
 	mu               sync.RWMutex
 	ranDataPlaneConn net.Conn
 	dcDataPlaneConn  net.Conn
-	dcRanDataPlane   dcRanDataPlane
-	dcLocalIP        string
+	legacyEndpoint   udpEndpoint
 	nrdcEnabled      bool
 	specifiedFlow    []string
 }
 
 type Ue struct {
-	ranControlPlaneIp string
-	ranDataPlaneIp    string
-	localDataPlaneIp  string
-
+	ranControlPlaneIp   string
 	ranControlPlanePort int
 
 	ranControlPlaneConn net.Conn
@@ -97,6 +95,8 @@ type Ue struct {
 	authenticationSubscription
 
 	sessions          map[uint8]*pduSessionContext
+	sessionMode       model.PduSessionMode
+	sessionConfigErr  error
 	ignoreSetupTunnel bool
 
 	*logger.UeLogger
@@ -104,6 +104,15 @@ type Ue struct {
 
 func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 	supi := config.Ue.PlmnId.Mcc + config.Ue.PlmnId.Mnc + config.Ue.Msin
+	mode := model.SelectPduSessionMode(config.Ue.Nrdc.Enable, config.Ue.RanDataPlanePort2)
+	master := udpEndpoint{ip: config.Ue.RanDataPlaneIp, port: config.Ue.RanDataPlanePort, localIP: config.Ue.LocalDataPlaneIp}
+	secondary := udpEndpoint{
+		ip: config.Ue.Nrdc.DcRanDataPlane.Ip, port: config.Ue.Nrdc.DcRanDataPlane.Port, localIP: config.Ue.Nrdc.DcLocalDataPlaneIp,
+	}
+	legacyEndpoint := secondary
+	if mode == model.DualRAN {
+		legacyEndpoint = udpEndpoint{}
+	}
 
 	var integrityAlgorithm ie.AlgIntegrity
 	if config.Ue.IntegrityAlgorithm.Nia0 {
@@ -141,10 +150,7 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 	}
 
 	ue := &Ue{
-		ranControlPlaneIp: config.Ue.RanControlPlaneIp,
-		ranDataPlaneIp:    config.Ue.RanDataPlaneIp,
-		localDataPlaneIp:  config.Ue.LocalDataPlaneIp,
-
+		ranControlPlaneIp:   config.Ue.RanControlPlaneIp,
 		ranControlPlanePort: config.Ue.RanControlPlanePort,
 
 		mcc:  config.Ue.PlmnId.Mcc,
@@ -175,8 +181,8 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 
 		sessions: map[uint8]*pduSessionContext{
 			constant.PDU_SESSION_ID: {
-				id:      constant.PDU_SESSION_ID,
-				ranPort: config.Ue.RanDataPlanePort,
+				id:       constant.PDU_SESSION_ID,
+				endpoint: master,
 				request: pduSession{
 					dnn: config.Ue.PduSession.Dnn,
 					sNssai: &models.Snssai{
@@ -184,28 +190,31 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 						Sd:  config.Ue.PduSession.Snssai.Sd,
 					},
 				},
-				tunName:     config.Ue.UeTunnelDevice,
-				nrdcEnabled: config.Ue.Nrdc.Enable,
-				dcRanDataPlane: dcRanDataPlane{
-					ip:   config.Ue.Nrdc.DcRanDataPlane.Ip,
-					port: config.Ue.Nrdc.DcRanDataPlane.Port,
-				},
-				dcLocalIP: config.Ue.Nrdc.DcLocalDataPlaneIp,
+				tunName:        config.Ue.UeTunnelDevice,
+				nrdcEnabled:    mode == model.LegacyNRDC,
+				legacyEndpoint: legacyEndpoint,
 			},
 		},
 		ignoreSetupTunnel: config.Ue.IgnoreSetupTunnel,
+		sessionMode:       mode,
+		sessionConfigErr:  validateSessionEndpoints(&config.Ue, mode),
 
 		UeLogger: logger,
 	}
-	if config.Ue.RanDataPlanePort2 != 0 && !config.Ue.Nrdc.Enable {
+	if config.Ue.RanDataPlanePort2 != 0 {
 		tunName := config.Ue.UeTunnelDevice2
 		if tunName == "" {
 			tunName = config.Ue.UeTunnelDevice + "-2"
 		}
+		endpoint := master
+		endpoint.port = config.Ue.RanDataPlanePort2
+		if mode == model.DualRAN {
+			endpoint = secondary
+		}
 		ue.sessions[constant.PDU_SESSION_ID_2] = &pduSessionContext{
-			id:      constant.PDU_SESSION_ID_2,
-			ranPort: config.Ue.RanDataPlanePort2,
-			tunName: tunName,
+			id:       constant.PDU_SESSION_ID_2,
+			endpoint: endpoint,
+			tunName:  tunName,
 			request: pduSession{
 				dnn: config.Ue.PduSession.Dnn,
 				sNssai: &models.Snssai{
@@ -218,7 +227,37 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 	return ue
 }
 
+func validateSessionEndpoints(config *model.UeIE, mode model.PduSessionMode) error {
+	if err := mode.ValidateSecondDataPlanePort(config.RanDataPlanePort, config.RanDataPlanePort2); err != nil {
+		return err
+	}
+	if err := util.ValidateIp(config.RanDataPlaneIp); err != nil {
+		return fmt.Errorf("ranDataPlaneIp: %w", err)
+	}
+	if err := util.ValidatePort(config.RanDataPlanePort); err != nil {
+		return fmt.Errorf("ranDataPlanePort: %w", err)
+	}
+	if config.LocalDataPlaneIp != "" {
+		if err := util.ValidateIp(config.LocalDataPlaneIp); err != nil {
+			return fmt.Errorf("localDataPlaneIp: %w", err)
+		}
+	}
+	if err := util.ValidateNrdc(&config.Nrdc); err != nil {
+		return err
+	}
+	if mode == model.DualRAN {
+		secondaryIP := net.ParseIP(config.Nrdc.DcRanDataPlane.Ip)
+		if secondaryIP.IsUnspecified() || secondaryIP.Equal(net.ParseIP(config.RanDataPlaneIp)) {
+			return errors.New("dual RAN requires a secondary dcRanDataPlane.ip distinct from ranDataPlaneIp")
+		}
+	}
+	return nil
+}
+
 func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) (err error) {
+	if u.sessionConfigErr != nil {
+		return fmt.Errorf("invalid UE session configuration: %w", u.sessionConfigErr)
+	}
 	u.UeLog.Infof("Starting UE: imsi-%s", u.supi)
 
 	if err := u.connectToRanControlPlane(); err != nil {
@@ -254,7 +293,7 @@ func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) (err error) {
 		if err := u.processPduSessionEstablishment(id); err != nil {
 			return fmt.Errorf("establish PDU session %d: %w", id, err)
 		}
-		if err := u.connectToRanDataPlane(session); err != nil {
+		if err := u.connectToRanDataPlane(ctx, session); err != nil {
 			return fmt.Errorf("connect PDU session %d data plane: %w", id, err)
 		}
 		if err := u.setupTunnelDevice(ctx, session); err != nil {
@@ -339,8 +378,21 @@ func (u *Ue) dialRanDataPlane(ip string, port int, localIP string) (net.Conn, er
 	return conn, nil
 }
 
-func (u *Ue) connectToRanDataPlane(session *pduSessionContext) error {
-	conn, err := u.dialRanDataPlane(u.ranDataPlaneIp, session.ranPort, u.localDataPlaneIp)
+func (u *Ue) usesSecondary(sessionID uint8) bool {
+	return u.sessionMode == model.DualRAN && sessionID == constant.PDU_SESSION_ID_2
+}
+
+func (u *Ue) connectToRanDataPlane(ctx context.Context, session *pduSessionContext) error {
+	endpoint := session.endpoint
+	var conn net.Conn
+	var err error
+	if u.usesSecondary(session.id) {
+		conn, err = bindSecondaryDataPlane(ctx, endpoint, model.SessionAttachment{
+			IMSI: constant.UE_IMSI_PREFIX + u.supi, SessionID: session.id, AttachID: session.attachID,
+		})
+	} else {
+		conn, err = u.dialRanDataPlane(endpoint.ip, endpoint.port, endpoint.localIP)
+	}
 	if err != nil {
 		return err
 	}
@@ -349,7 +401,8 @@ func (u *Ue) connectToRanDataPlane(session *pduSessionContext) error {
 	session.mu.Unlock()
 
 	if session.nrdcEnabled {
-		conn, err := u.dialRanDataPlane(session.dcRanDataPlane.ip, session.dcRanDataPlane.port, session.dcLocalIP)
+		legacy := session.legacyEndpoint
+		conn, err := u.dialRanDataPlane(legacy.ip, legacy.port, legacy.localIP)
 		if err != nil {
 			return err
 		}
@@ -357,7 +410,7 @@ func (u *Ue) connectToRanDataPlane(session *pduSessionContext) error {
 		session.dcDataPlaneConn = conn
 		session.mu.Unlock()
 	}
-	u.RanLog.Infof("Connected to RAN data plane: %s:%d", u.ranDataPlaneIp, session.ranPort)
+	u.RanLog.Infof("Connected to RAN data plane: %s:%d", endpoint.ip, endpoint.port)
 	return nil
 }
 
@@ -564,7 +617,7 @@ func (u *Ue) processPduSessionEstablishment(sessionID uint8) error {
 	if session == nil {
 		return fmt.Errorf("unknown PDU session %d", sessionID)
 	}
-	if err := u.ranControlPlaneConn.SetDeadline(time.Now().Add(12 * time.Second)); err != nil {
+	if err := u.ranControlPlaneConn.SetDeadline(time.Now().Add(model.SessionEstablishmentTimeout)); err != nil {
 		return err
 	}
 	u.PduLog.Infoln("Processing PDU session establishment")
@@ -585,7 +638,15 @@ func (u *Ue) processPduSessionEstablishment(sessionID uint8) error {
 	}
 	u.NasLog.Tracef("Encoded UL NAS transport pdu session establishment request: %+v", encodedUlNasTransportPduSessionEstablishmentRequest)
 
-	n, err := u.ranControlPlaneConn.Write(encodedUlNasTransportPduSessionEstablishmentRequest)
+	wire := encodedUlNasTransportPduSessionEstablishmentRequest
+	if u.usesSecondary(sessionID) {
+		session.attachID = model.NewAttachID()
+		wire, err = model.FrameN1Attachment(sessionID, session.attachID, wire)
+		if err != nil {
+			return err
+		}
+	}
+	n, err := u.ranControlPlaneConn.Write(wire)
 	if err != nil {
 		return fmt.Errorf("error send ul nas transport pdu session establishment request: %+v", err)
 	}
@@ -849,6 +910,9 @@ func (u *Ue) handleDataPlane(ctx context.Context, session *pduSessionContext) {
 }
 
 func (u *Ue) updateDataPlane(ctx context.Context, session *pduSessionContext) {
+	if u.sessionMode == model.DualRAN {
+		return
+	}
 	session.mu.Lock()
 	if session.nrdcEnabled {
 		conn := session.dcDataPlaneConn
@@ -863,7 +927,8 @@ func (u *Ue) updateDataPlane(ctx context.Context, session *pduSessionContext) {
 	}
 	session.mu.Unlock()
 
-	conn, err := u.dialRanDataPlane(session.dcRanDataPlane.ip, session.dcRanDataPlane.port, session.dcLocalIP)
+	legacy := session.legacyEndpoint
+	conn, err := u.dialRanDataPlane(legacy.ip, legacy.port, legacy.localIP)
 	if err != nil {
 		u.RanLog.Errorf("Error connecting to DC RAN data plane: %v", err)
 		return

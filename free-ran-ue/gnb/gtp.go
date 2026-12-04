@@ -161,13 +161,13 @@ func forwardPacketToUe(gtpPacket []byte, dataPlaneByTEID *sync.Map, gnbLogger *l
 	}
 	plane := target.(dataPlaneContext).dataPlane()
 	plane.mu.RLock()
-	peer := plane.dataPlaneAddress
-	defer plane.mu.RUnlock()
-	if peer == nil || plane.closed || plane.listener == nil {
+	peer, listener, closed := plane.dataPlaneAddress, plane.listener, plane.closed
+	plane.mu.RUnlock()
+	if peer == nil || closed || listener == nil {
 		gnbLogger.GtpLog.Debugf("No active UDP peer for DL TEID %s", teid)
 		return
 	}
-	n, err := plane.listener.WriteToUDP(payload, peer)
+	n, err := listener.WriteToUDP(payload, peer)
 	if err != nil {
 		gnbLogger.GtpLog.Warnf("Error writing GTP payload to UE: %v", err)
 		return
