@@ -5,10 +5,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	loggergo "github.com/Alonza0314/logger-go/v2"
@@ -26,11 +30,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type dlTeidAndUeType struct {
-	dlTeid []byte
-	ueType constant.UeType
-}
-
 type xnInterface struct {
 	enable       bool
 	xnListenIp   string
@@ -46,6 +45,19 @@ type api struct {
 	router *gin.Engine
 	server *http.Server
 }
+
+type pendingBinding struct {
+	listener *net.UDPConn
+	imsi     string
+}
+
+type udpPeer struct {
+	listener *net.UDPConn
+	address  netip.AddrPort
+}
+
+var errUeContextReleased = errors.New("UE context released during PDU session establishment")
+var errInvalidSessionAttachment = errors.New("invalid remote session attachment")
 
 type Gnb struct {
 	amfN2Ip string
@@ -63,8 +75,9 @@ type Gnb struct {
 
 	ranControlPlanePort int
 	ranDataPlanePort    int
+	ranDataPlanePort2   int
 
-	n2Conn *sctp.SCTPConn
+	n2Conn io.ReadWriteCloser
 	n3Conn *net.UDPConn
 
 	gnbId   []byte
@@ -74,21 +87,27 @@ type Gnb struct {
 	tai    ie.TAI
 	snssai ie.SNSSAI
 
-	staticNrdc bool
+	sessionMode model.PduSessionMode
 
 	xnInterface
 
 	ranControlPlaneListener *net.Listener
 	ranDataPlaneServer      *net.UDPConn
+	ranDataPlaneServer2     *net.UDPConn
 	xnListener              *net.Listener
 
-	ranUeConns            sync.Map // ranUeId -> *RanUe
-	xnUeConns             sync.Map // *XnUe -> struct{}
-	dlTeidToUe            sync.Map // dlTeid -> *(Ran/Xn)Ue
-	addressToUe           sync.Map // UDP address -> *(Ran/Xn)Ue
-	imsiTodlTeidAndUeType sync.Map // imsi -> dlTeidAndUeType
+	ranUeConns        sync.Map // RAN UE NGAP ID -> *RanUe
+	xnUeConns         sync.Map // *XnUe -> struct{}
+	dataPlaneByTEID   sync.Map // DL TEID -> dataPlaneContext
+	dataPlaneByPeer   sync.Map // udpPeer -> dataPlaneContext
+	pendingBindings   sync.Map // pendingBinding -> dataPlaneContext
+	xnPendingBindings sync.Map // xnPendingBinding -> *xnPduSession
+	xnSessionMu       sync.Mutex
+	xnSessions        map[xnSessionKey]*xnPduSession
 
 	gtpChannel chan []byte
+	stop       context.CancelFunc
+	ranWorkers sync.WaitGroup
 
 	ranUeNgapIdGenerator *RanUeNgapIdGenerator
 	teidGenerator        *TeidGenerator
@@ -156,6 +175,7 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
 		ranN3Port:           config.Gnb.RanN3Port,
 		ranControlPlanePort: config.Gnb.RanControlPlanePort,
 		ranDataPlanePort:    config.Gnb.RanDataPlanePort,
+		ranDataPlanePort2:   config.Gnb.RanDataPlanePort2,
 
 		gnbId:   gnbId,
 		gnbName: config.Gnb.GnbName,
@@ -164,7 +184,7 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
 		tai:    tai,
 		snssai: snssai,
 
-		staticNrdc: config.Gnb.StaticNrdc,
+		sessionMode: model.SelectPduSessionMode(config.Gnb.StaticNrdc, config.Gnb.RanDataPlanePort2),
 		xnInterface: xnInterface{
 			enable:       config.Gnb.XnInterface.Enable,
 			xnListenIp:   config.Gnb.XnInterface.XnListenIp,
@@ -172,12 +192,6 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
 			xnDialIp:     config.Gnb.XnInterface.XnDialIp,
 			xnDialPort:   config.Gnb.XnInterface.XnDialPort,
 		},
-
-		ranUeConns:            sync.Map{},
-		xnUeConns:             sync.Map{},
-		dlTeidToUe:            sync.Map{},
-		addressToUe:           sync.Map{},
-		imsiTodlTeidAndUeType: sync.Map{},
 
 		ranUeNgapIdGenerator: NewRanUeNgapIdGenerator(),
 		teidGenerator:        NewTeidGenerator(),
@@ -197,6 +211,9 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
 }
 
 func (g *Gnb) Start(ctx context.Context) error {
+	if err := g.validateSessionEndpoints(); err != nil {
+		return fmt.Errorf("invalid gNB session configuration: %w", err)
+	}
 	g.RanLog.Infoln("Starting GNB")
 
 	if err := g.connectToAmf(); err != nil {
@@ -223,7 +240,6 @@ func (g *Gnb) Start(ctx context.Context) error {
 	if g.xnInterface.enable {
 		if err := g.startXnListener(); err != nil {
 			g.XnLog.Errorf("Error starting XN listener: %v", err)
-			close(g.gtpChannel)
 			if err := g.n3Conn.Close(); err != nil {
 				g.GtpLog.Errorf("Error closing N3 connection: %v", err)
 			}
@@ -239,11 +255,12 @@ func (g *Gnb) Start(ctx context.Context) error {
 	if err := g.startRanControlPlaneListener(); err != nil {
 		g.RanLog.Errorf("Error starting ran control plane listener: %v", err)
 
-		if err := (*g.xnListener).Close(); err != nil {
-			g.XnLog.Errorf("Error closing XN listener: %v", err)
+		if g.xnListener != nil {
+			if err := (*g.xnListener).Close(); err != nil {
+				g.XnLog.Errorf("Error closing XN listener: %v", err)
+			}
 		}
 
-		close(g.gtpChannel)
 		if err := g.n3Conn.Close(); err != nil {
 			g.GtpLog.Errorf("Error closing N3 connection: %v", err)
 		}
@@ -258,10 +275,11 @@ func (g *Gnb) Start(ctx context.Context) error {
 		if err := (*g.ranControlPlaneListener).Close(); err != nil {
 			g.RanLog.Errorf("Error closing ran control plane listener: %v", err)
 		}
-		if err := (*g.xnListener).Close(); err != nil {
-			g.XnLog.Errorf("Error closing XN listener: %v", err)
+		if g.xnListener != nil {
+			if err := (*g.xnListener).Close(); err != nil {
+				g.XnLog.Errorf("Error closing XN listener: %v", err)
+			}
 		}
-		close(g.gtpChannel)
 		if err := g.n3Conn.Close(); err != nil {
 			g.GtpLog.Errorf("Error closing N3 connection: %v", err)
 		}
@@ -271,11 +289,15 @@ func (g *Gnb) Start(ctx context.Context) error {
 		return err
 	}
 
+	ctx, g.stop = context.WithCancel(ctx)
 	g.startGtpProcessor(ctx)
 
-	go g.startDataPlaneProcessor()
+	g.ranWorkers.Go(func() { g.startDataPlaneProcessor(ctx, g.ranDataPlaneServer) })
+	if g.ranDataPlaneServer2 != nil {
+		g.ranWorkers.Go(func() { g.startDataPlaneProcessor(ctx, g.ranDataPlaneServer2) })
+	}
 
-	go func() {
+	g.ranWorkers.Go(func() {
 		if !g.xnInterface.enable {
 			return
 		}
@@ -290,11 +312,11 @@ func (g *Gnb) Start(ctx context.Context) error {
 				continue
 			}
 			g.XnLog.Infof("New XN connection accepted from: %v", conn.RemoteAddr())
-			go xnInterfaceProcessor(conn, g)
+			g.ranWorkers.Go(func() { xnInterfaceProcessor(ctx, conn, g) })
 		}
-	}()
+	})
 
-	go func() {
+	g.ranWorkers.Go(func() {
 		for {
 			conn, err := (*g.ranControlPlaneListener).Accept()
 			if err != nil {
@@ -306,14 +328,14 @@ func (g *Gnb) Start(ctx context.Context) error {
 			}
 			g.RanLog.Infof("New UE connection accepted from: %v", conn.RemoteAddr())
 			ranUe := NewRanUe(conn, g.ranUeNgapIdGenerator)
-			if g.staticNrdc {
+			if g.sessionMode == model.LegacyNRDC {
 				ranUe.ActivateNrdc()
 			}
 
 			g.ranUeConns.Store(ranUe.GetRanUeId(), ranUe)
-			go g.handleRanConnection(ctx, ranUe)
+			g.ranWorkers.Go(func() { g.handleRanConnection(ctx, ranUe) })
 		}
-	}()
+	})
 
 	g.startApiServer()
 
@@ -324,11 +346,15 @@ func (g *Gnb) Start(ctx context.Context) error {
 func (g *Gnb) Stop() {
 	g.RanLog.Infoln("Stopping GNB")
 
+	g.stop()
 	g.stopApiServer()
 
-	if err := g.ranDataPlaneServer.Close(); err != nil {
-		g.RanLog.Errorf("Error stopping ran data plane listener: %v", err)
-		return
+	for _, listener := range []*net.UDPConn{g.ranDataPlaneServer, g.ranDataPlaneServer2} {
+		if listener != nil {
+			if err := listener.Close(); err != nil {
+				g.RanLog.Errorf("Error stopping ran data plane listener: %v", err)
+			}
+		}
 	}
 	g.RanLog.Debugln("ran data plane listener stopped")
 	g.RanLog.Tracef("ran data plane listener stopped at %s:%d", g.ranDataPlaneIp, g.ranDataPlanePort)
@@ -348,26 +374,6 @@ func (g *Gnb) Stop() {
 		g.XnLog.Tracef("XN listener stopped at %s:%d", g.xnInterface.xnListenIp, g.xnInterface.xnListenPort)
 	}
 
-	var wg sync.WaitGroup
-	g.ranUeConns.Range(func(key, value interface{}) bool {
-		wg.Add(1)
-		go func(ranUe *RanUe) {
-			defer wg.Done()
-			if ranUe, ok := key.(*RanUe); ok {
-				g.RanLog.Tracef("UE %v still in connection", ranUe.GetN1Conn().RemoteAddr())
-				if err := ranUe.GetN1Conn().Close(); err != nil {
-					g.RanLog.Errorf("Error closing UE connection: %v", err)
-				}
-			}
-			g.RanLog.Debugf("Closed UE connection from: %v", ranUe.GetN1Conn().RemoteAddr())
-		}(value.(*RanUe))
-		return true
-	})
-	wg.Wait()
-
-	close(g.gtpChannel)
-	g.GtpLog.Debugln("GTP channel closed")
-
 	if err := g.n3Conn.Close(); err != nil {
 		g.RanLog.Errorf("Error stopping N3 connection: %v", err)
 		return
@@ -382,6 +388,7 @@ func (g *Gnb) Stop() {
 	g.SctpLog.Tracef("N2 connection closed at %s:%d", g.ranN2Ip, g.ranN2Port)
 	g.SctpLog.Debugln("N2 connection closed")
 
+	g.ranWorkers.Wait()
 	g.RanLog.Infoln("GNB stopped")
 }
 
@@ -400,6 +407,15 @@ func (g *Gnb) connectToAmf() error {
 		return fmt.Errorf("error connecting to AMF: %v", err)
 	}
 	g.SctpLog.Debugln("Dial SCTP to AMF success")
+	connected := false
+	defer func() {
+		if !connected {
+			_ = conn.Close()
+		}
+	}()
+	if err := conn.SetWriteTimeout(syscall.NsecToTimeval(int64(time.Second))); err != nil {
+		return fmt.Errorf("set N2 write timeout: %w", err)
+	}
 
 	info, err := conn.GetDefaultSentParam()
 	if err != nil {
@@ -413,6 +429,7 @@ func (g *Gnb) connectToAmf() error {
 	}
 
 	g.n2Conn = conn
+	connected = true
 
 	g.RanLog.Infof("Connected to AMF: %v", amfAddr.String())
 	return nil
@@ -494,42 +511,51 @@ func (g *Gnb) setupN2() error {
 	return nil
 }
 
-func (g *Gnb) setupN1(ranUe *RanUe) error {
+func (g *Gnb) setupN1(ctx context.Context, ranUe *RanUe) error {
 	g.RanLog.Infoln("Setting up N1")
-
-	// ue initialization
 	if err := g.processUeInitialization(ranUe); err != nil {
-		return fmt.Errorf("error process ue initialization: %v", err)
+		return fmt.Errorf("error process ue initialization: %w", err)
 	}
 
-	// pdu session establishment
-	ranUe.SetDlTeid(g.teidGenerator.AllocateTeid())
-	if err := g.processUePduSessionEstablishment(ranUe); err != nil {
+	sessions, err := g.prepareUeSessions(ranUe)
+	if err != nil {
 		return err
 	}
-
-	g.dlTeidToUe.Store(hex.EncodeToString(ranUe.GetDlTeid()), ranUe)
-	g.GtpLog.Debugf("Stored RAN UE %s with DL TEID %s to dlTeidToUe", ranUe.GetMobileIdentityIMSI(), hex.EncodeToString(ranUe.GetDlTeid()))
-
-	g.imsiTodlTeidAndUeType.Store(ranUe.GetMobileIdentityIMSI(), dlTeidAndUeType{
-		dlTeid: ranUe.GetDlTeid(),
-		ueType: constant.UE_TYPE_RAN,
-	})
-	g.GtpLog.Debugf("Sent DL TEID %s to imsiTodlTeidAndUeType", hex.EncodeToString(ranUe.GetDlTeid()))
-
+	for _, session := range sessions {
+		if err := g.processUePduSessionEstablishment(ctx, ranUe, session); err != nil {
+			return err
+		}
+	}
 	g.RanLog.Infof("UE %s N1 setup complete", ranUe.GetMobileIdentityIMSI())
 	return nil
 }
 
-func (g *Gnb) releaseN1(ranUe *RanUe) error {
-	g.RanLog.Infoln("Waiting for UE to release N1")
-
-	if err := g.processUeDeRegistration(ranUe); err != nil {
-		return fmt.Errorf("error processing UE deregistration: %v", err)
+func (g *Gnb) prepareUeSessions(ranUe *RanUe) ([]*ranPduSession, error) {
+	if g.ranDataPlaneServer == nil {
+		return nil, errors.New("missing Master UDP listener for PDU session 4")
+	}
+	if g.sessionMode == model.SingleRAN && g.ranDataPlanePort2 != 0 && g.ranDataPlaneServer2 == nil {
+		return nil, errors.New("missing Master UDP listener for PDU session 5")
+	}
+	first, err := ranUe.addSession(constant.PDU_SESSION_ID, g.teidGenerator, g.ranDataPlaneServer, "")
+	if err != nil {
+		return nil, err
+	}
+	if g.ranDataPlanePort2 == 0 {
+		return []*ranPduSession{first}, nil
 	}
 
-	g.RanLog.Infoln("N1 released")
-	return nil
+	var secondary string
+	listener := g.ranDataPlaneServer2
+	if g.sessionMode == model.DualRAN {
+		secondary = net.JoinHostPort(g.xnDialIp, strconv.Itoa(g.xnDialPort))
+		listener = nil
+	}
+	second, err := ranUe.addSession(constant.PDU_SESSION_ID_2, g.teidGenerator, listener, secondary)
+	if err != nil {
+		return nil, err
+	}
+	return []*ranPduSession{first, second}, nil
 }
 
 func (g *Gnb) startGtpProcessor(ctx context.Context) {
@@ -540,7 +566,7 @@ func (g *Gnb) startGtpProcessor(ctx context.Context) {
 	go forwardGtpPacketToN3Conn(ctx, g.n3Conn, g.gtpChannel, g.GnbLogger)
 	g.GtpLog.Debugln("Forward GTP packet to N3 connection started")
 
-	go receiveGtpPacketFromN3Conn(ctx, g.n3Conn, g.ranDataPlaneServer, g.GnbLogger, &g.dlTeidToUe)
+	go receiveGtpPacketFromN3Conn(g.n3Conn, g.GnbLogger, &g.dataPlaneByTEID)
 	g.GtpLog.Debugln("Receive GTP packet from N3 connection started")
 
 	g.GtpLog.Infoln("GTP processor started")
@@ -580,12 +606,38 @@ func (g *Gnb) startRanControlPlaneListener() error {
 	return nil
 }
 
+func (g *Gnb) validateSessionEndpoints() error {
+	if err := g.sessionMode.ValidateSecondDataPlanePort(g.ranDataPlanePort, g.ranDataPlanePort2); err != nil {
+		return err
+	}
+	if err := util.ValidateIp(g.ranDataPlaneIp); err != nil {
+		return fmt.Errorf("ranDataPlaneIp: %w", err)
+	}
+	if err := util.ValidatePort(g.ranDataPlanePort); err != nil {
+		return fmt.Errorf("ranDataPlanePort: %w", err)
+	}
+	if g.sessionMode != model.SingleRAN && !g.xnInterface.enable {
+		return errors.New("staticNrdc requires xnInterface.enable")
+	}
+	return util.ValidateXnInterfaceIe(&model.XnInterfaceIE{
+		Enable: g.xnInterface.enable, XnListenIp: g.xnListenIp, XnListenPort: g.xnListenPort,
+		XnDialIp: g.xnDialIp, XnDialPort: g.xnDialPort,
+	})
+}
+
 func (g *Gnb) startRanDataPlaneServer() error {
 	g.RanLog.Infoln("Starting RAN data plane server")
 
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(g.ranDataPlaneIp), Port: g.ranDataPlanePort})
 	if err != nil {
 		return err
+	}
+	if g.ranDataPlanePort2 != 0 && g.sessionMode == model.SingleRAN {
+		g.ranDataPlaneServer2, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(g.ranDataPlaneIp), Port: g.ranDataPlanePort2})
+		if err != nil {
+			return errors.Join(fmt.Errorf("listen on second RAN data plane endpoint: %w", err), conn.Close())
+		}
+		g.RanLog.Infof("Second RAN data plane address: %s", g.ranDataPlaneServer2.LocalAddr())
 	}
 	g.ranDataPlaneServer = conn
 
@@ -598,32 +650,103 @@ func (g *Gnb) startRanDataPlaneServer() error {
 }
 
 func (g *Gnb) handleRanConnection(ctx context.Context, ranUe *RanUe) {
+	closeOnCancel := context.AfterFunc(ctx, func() { _ = ranUe.GetN1Conn().Close() })
 	defer func() {
-		if err := ranUe.GetN1Conn().Close(); err != nil {
-			g.RanLog.Errorf("Error closing UE connection: %v", err)
-		}
-		g.RanLog.Infof("Closed UE connection from: %v", ranUe.GetN1Conn().RemoteAddr())
-		ranUe.Release(g.ranUeNgapIdGenerator, g.teidGenerator)
-		g.ranUeConns.Delete(ranUe.GetRanUeId())
+		closeOnCancel()
+		_ = ranUe.GetN1Conn().Close()
+		g.releaseRanUe(ranUe)
 	}()
 
-	if err := g.setupN1(ranUe); err != nil {
+	if err := g.setupN1(ctx, ranUe); err != nil {
+		if errors.Is(err, errUeContextReleased) {
+			return
+		}
 		g.RanLog.Errorf("Error setting up N1: %v", err)
-		return
+		if ctx.Err() != nil || ranUe.GetAmfUeId() < 0 {
+			return
+		}
+		if ranUe.releasingContext() {
+			g.awaitUeContextRelease(ctx, ranUe)
+			return
+		}
+		if errors.Is(err, errInvalidSessionAttachment) {
+			g.requestUeContextRelease(ctx, ranUe)
+			return
+		}
+		// A UE that detected the setup failure may still send protected NAS
+		// Deregistration on the shared connection.
+		_ = ranUe.GetN1Conn().SetReadDeadline(time.Now().Add(13 * time.Second))
 	}
-	g.GtpLog.Debugf("DL TEID: %s, UL TEID: %s", hex.EncodeToString(ranUe.GetDlTeid()), hex.EncodeToString(ranUe.GetUlTeid()))
-
-	if err := g.releaseN1(ranUe); err != nil {
-		g.RanLog.Errorf("Error releasing N1: %v", err)
-		return
+	if err := g.forwardConnectedNAS(ctx, ranUe); err != nil {
+		if ranUe.releasingContext() {
+			g.awaitUeContextRelease(ctx, ranUe)
+		} else if ctx.Err() == nil {
+			g.RanLog.Warnf("Lost UE access connection: %v", err)
+			g.requestUeContextRelease(ctx, ranUe)
+			return
+		} else {
+			return
+		}
 	}
 	g.RanLog.Infof("UE %s N1 released", ranUe.GetMobileIdentityIMSI())
 }
 
-func (g *Gnb) startDataPlaneProcessor() {
+func (g *Gnb) publishDataPlane(imsi string, target dataPlaneContext) {
+	plane := target.dataPlane()
+	plane.mu.Lock()
+	defer plane.mu.Unlock()
+	if !plane.closed {
+		g.dataPlaneByTEID.Store(hex.EncodeToString(plane.dlTeid), target)
+		if plane.dataPlaneAddress == nil {
+			g.pendingBindings.Store(pendingBinding{plane.listener, imsi}, target)
+		}
+	}
+}
+
+func (g *Gnb) bindDataPlane(imsi string, peer *net.UDPAddr, target dataPlaneContext) bool {
+	plane := target.dataPlane()
+	plane.mu.Lock()
+	defer plane.mu.Unlock()
+	binding := pendingBinding{plane.listener, imsi}
+	if plane.closed || !g.pendingBindings.CompareAndDelete(binding, target) {
+		return false
+	}
+	key := udpPeer{plane.listener, peer.AddrPort()}
+	if existing, loaded := g.dataPlaneByPeer.LoadOrStore(key, target); loaded {
+		if _, remote := existing.(*xnPduSession); remote || !g.dataPlaneByPeer.CompareAndSwap(key, existing, target) {
+			g.pendingBindings.LoadOrStore(binding, target)
+			return false
+		}
+	}
+	plane.dataPlaneAddress = peer
+	return true
+}
+
+func (g *Gnb) releaseDataPlane(imsi string, target dataPlaneContext) {
+	plane := target.dataPlane()
+	plane.mu.Lock()
+	defer plane.mu.Unlock()
+	if plane.closed {
+		return
+	}
+	plane.closed = true
+	if remote, ok := target.(*xnPduSession); ok {
+		g.xnPendingBindings.CompareAndDelete(xnPendingBinding{plane.listener, remote.request.SessionAttachment}, remote)
+	} else {
+		g.pendingBindings.CompareAndDelete(pendingBinding{plane.listener, imsi}, target)
+	}
+	g.dataPlaneByTEID.CompareAndDelete(hex.EncodeToString(plane.dlTeid), target)
+	if plane.dataPlaneAddress != nil {
+		g.dataPlaneByPeer.CompareAndDelete(udpPeer{plane.listener, plane.dataPlaneAddress.AddrPort()}, target)
+		plane.dataPlaneAddress = nil
+	}
+	g.teidGenerator.ReleaseTeid(plane.dlTeid)
+}
+
+func (g *Gnb) startDataPlaneProcessor(ctx context.Context, listener *net.UDPConn) {
 	buffer := make([]byte, 4096)
 	for {
-		n, ueAddress, err := g.ranDataPlaneServer.ReadFromUDP(buffer)
+		n, ueAddress, err := listener.ReadFromUDP(buffer)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				g.RanLog.Infoln("RAN data plane server closed")
@@ -637,62 +760,57 @@ func (g *Gnb) startDataPlaneProcessor() {
 
 		tmp := make([]byte, n)
 		copy(tmp, buffer[:n])
-		if n > len(constant.UE_DATA_PLANE_INITIAL_PACKET) && string(tmp[:len(constant.UE_DATA_PLANE_INITIAL_PACKET)]) == constant.UE_DATA_PLANE_INITIAL_PACKET {
-			go g.handleUeDataPlaneInitialPacket(ueAddress, string(tmp[len(constant.UE_DATA_PLANE_INITIAL_PACKET)+1:n]))
-		} else {
-			go g.handleUeDataPlanePacket(ueAddress, tmp)
-		}
-	}
-}
-
-func (g *Gnb) handleUeDataPlaneInitialPacket(ueAddress *net.UDPAddr, imsi string) {
-	var dlTeidAndUeTypeInstance dlTeidAndUeType
-	for try := 0; ; try += 1 {
-		dlTeidAndUeTypeValue, exists := g.imsiTodlTeidAndUeType.Load(imsi)
-		if !exists {
-			if try == 100 {
-				g.RanLog.Errorf("No DL TEID and UE type found for IMSI: %s", imsi)
-				return
+		if model.IsUDPBindControl(tmp) {
+			g.handleXnUDPBind(listener, ueAddress, tmp)
+		} else if imsi, ok := strings.CutPrefix(string(tmp), constant.UE_DATA_PLANE_INITIAL_PACKET+" "); ok {
+			key := pendingBinding{listener, imsi}
+			if !g.bindPendingDataPlane(key, ueAddress) {
+				g.ranWorkers.Go(func() { g.waitForDataPlaneBinding(ctx, key, ueAddress) })
 			}
-			time.Sleep(100 * time.Millisecond)
 		} else {
-			dlTeidAndUeTypeInstance = dlTeidAndUeTypeValue.(dlTeidAndUeType)
-			break
+			g.handleUeDataPlanePacket(ctx, listener, ueAddress, tmp)
 		}
-	}
-
-	g.imsiTodlTeidAndUeType.Delete(imsi)
-
-	ue, exists := g.dlTeidToUe.Load(hex.EncodeToString(dlTeidAndUeTypeInstance.dlTeid))
-	if !exists {
-		g.RanLog.Warnf("No UE found for DL TEID: %s", hex.EncodeToString(dlTeidAndUeTypeInstance.dlTeid))
-		return
-	}
-
-	switch dlTeidAndUeTypeInstance.ueType {
-	case constant.UE_TYPE_RAN:
-		ue.(*RanUe).SetDataPlaneAddress(ueAddress)
-		g.addressToUe.Store(ueAddress.String(), ue)
-		g.RanLog.Infof("Set data plane address %s for UE: %s", ueAddress.String(), ue.(*RanUe).GetMobileIdentityIMSI())
-	case constant.UE_TYPE_XN:
-		ue.(*XnUe).SetDataPlaneAddress(ueAddress)
-		g.addressToUe.Store(ueAddress.String(), ue)
-		g.XnLog.Infof("Set data plane address %s for UE: %s", ueAddress.String(), ue.(*XnUe).GetIMSI())
 	}
 }
 
-func (g *Gnb) handleUeDataPlanePacket(ueAddress *net.UDPAddr, buffer []byte) {
-	ue, exists := g.addressToUe.Load(ueAddress.String())
+func (g *Gnb) bindPendingDataPlane(key pendingBinding, ueAddress *net.UDPAddr) bool {
+	target, exists := g.pendingBindings.Load(key)
+	if exists && g.bindDataPlane(key.imsi, ueAddress, target.(dataPlaneContext)) {
+		g.RanLog.Infof("Set data plane address %s on %s for UE: %s", ueAddress, key.listener.LocalAddr(), key.imsi)
+		return true
+	}
+	return false
+}
+
+func (g *Gnb) waitForDataPlaneBinding(ctx context.Context, key pendingBinding, ueAddress *net.UDPAddr) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for range 101 {
+		if g.bindPendingDataPlane(key, ueAddress) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+	g.RanLog.Errorf("No pending data plane on %s for IMSI: %s", key.listener.LocalAddr(), key.imsi)
+}
+
+func (g *Gnb) handleUeDataPlanePacket(ctx context.Context, listener *net.UDPConn, ueAddress *net.UDPAddr, buffer []byte) {
+	target, exists := g.dataPlaneByPeer.Load(udpPeer{listener, ueAddress.AddrPort()})
 	if !exists {
-		g.RanLog.Warnf("No UE found for data plane address: %s", ueAddress.String())
+		g.RanLog.Warnf("No session found for data plane address: %s", ueAddress)
 		return
 	}
-
-	switch u := ue.(type) {
-	case *RanUe:
-		go formatGtpPacketAndWriteToGtpChannel(u.GetUlTeid(), buffer, g.gtpChannel, g.GnbLogger)
-	case *XnUe:
-		go formatGtpPacketAndWriteToGtpChannel(u.GetUlTeid(), buffer, g.gtpChannel, g.GnbLogger)
+	plane := target.(dataPlaneContext).dataPlane()
+	plane.mu.RLock()
+	teid := plane.ulTeid
+	active := !plane.closed && len(teid) == 4
+	plane.mu.RUnlock()
+	if active {
+		formatGtpPacketAndWriteToGtpChannel(ctx, teid, buffer, g.gtpChannel, g.GnbLogger)
 	}
 }
 
@@ -809,25 +927,37 @@ func (g *Gnb) processUeInitialization(ranUe *RanUe) error {
 	return nil
 }
 
-func (g *Gnb) processUePduSessionEstablishment(ranUe *RanUe) error {
+func (g *Gnb) processUePduSessionEstablishment(ctx context.Context, ranUe *RanUe, session *ranPduSession) (err error) {
+	defer func() {
+		if err != nil {
+			g.releaseRanSession(ranUe, session)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	g.NgapLog.Infof("Processing UE %s PDU session establishment", ranUe.GetMobileIdentityIMSI())
 
-	// receive pdu session establishment request from UE and send to AMF
-	pduSessionEstablishmentRequest := make([]byte, 1024)
-	n, err := ranUe.GetN1Conn().Read(pduSessionEstablishmentRequest)
-	if err != nil {
-		return fmt.Errorf("error receive pdu session establishment request from UE: %v", err)
+	// A remote session has a bounded setup budget shared with its NGAP handler.
+	if session.secondary != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, model.SessionEstablishmentTimeout-2*time.Second)
+		defer cancel()
 	}
-	g.NasLog.Tracef("Received %d bytes of PDU Session Establishment Request from UE", n)
+	pduSessionEstablishmentRequest, err := readSessionEstablishmentNAS(ctx, ranUe.GetN1Conn(), session)
+	if err != nil {
+		return fmt.Errorf("error receive pdu session establishment request from UE: %w", err)
+	}
+	g.NasLog.Tracef("Received %d bytes of PDU Session Establishment Request from UE", len(pduSessionEstablishmentRequest))
 	g.NasLog.Debugln("Receive PDU Session Establishment Request from UE")
 
-	uplinkNasTransport, err := getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, pduSessionEstablishmentRequest[:n], g.gnbId)
+	uplinkNasTransport, err := getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, pduSessionEstablishmentRequest, g.gnbId)
 	if err != nil {
 		return fmt.Errorf("error get uplink nas transport: %v", err)
 	}
 	g.NgapLog.Tracef("Get uplink NAS transport: %+v", uplinkNasTransport)
 
-	n, err = g.n2Conn.Write(uplinkNasTransport)
+	n, err := g.n2Conn.Write(uplinkNasTransport)
 	if err != nil {
 		return fmt.Errorf("error send uplink nas transport to AMF: %v", err)
 	}
@@ -836,22 +966,65 @@ func (g *Gnb) processUePduSessionEstablishment(ranUe *RanUe) error {
 
 	// wait dispatcher to receive ngap pdu session resource setup request from AMF
 
-	<-ranUe.GetPduSessionEstablishmentCompleteChan()
-	g.NgapLog.Infof("UE %s PDU session establishment completed", ranUe.GetMobileIdentityIMSI())
-	return nil
+	select {
+	case err := <-session.setupResult:
+		if err == nil {
+			g.NgapLog.Infof("UE %s PDU session establishment completed (ID %d)", ranUe.GetMobileIdentityIMSI(), session.id)
+		}
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ranUe.ueContextReleaseCompleteChan:
+		return errUeContextReleased
+	case <-time.After(15 * time.Second):
+		return fmt.Errorf("timed out waiting for PDU session %d setup", session.id)
+	}
+}
+
+func readSessionEstablishmentNAS(ctx context.Context, conn net.Conn, session *ranPduSession) ([]byte, error) {
+	if session.secondary == "" {
+		var buf [1024]byte
+		n, err := conn.Read(buf[:])
+		if err == nil && model.IsN1AttachmentPrefix(buf[:n]) {
+			return nil, errInvalidSessionAttachment
+		}
+		return buf[:n], err
+	}
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, err
+	}
+	id, nas, err := model.ReadN1Attachment(conn, session.id)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidSessionAttachment, err)
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	if err := session.setAttachment(ctx, id); err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidSessionAttachment, err)
+	}
+	return nas, nil
 }
 
 func (g *Gnb) processUePduSessionModifyIndication(ranUe *RanUe) error {
+	if g.sessionMode == model.DualRAN {
+		return errors.New("legacy NR-DC modification is unavailable in Dual RAN mode")
+	}
 	g.NgapLog.Infoln("Processing UE PDU Session Modify Indication")
 
-	pduSessionModifyIndicationTransfer, err := getPDUSessionResourceModifyIndicationTransfer(ranUe.GetDlTeid(), g.ranN3Ip, 1)
+	session := ranUe.session(constant.PDU_SESSION_ID)
+	if session == nil || session.local == nil || !session.hasActiveDataPlane() {
+		return errors.New("no established PDU session to modify")
+	}
+	pduSessionModifyIndicationTransfer, err := getPDUSessionResourceModifyIndicationTransfer(session.local.GetDlTeid(), g.ranN3Ip, 1)
 	if err != nil {
 		return fmt.Errorf("error get pdu session modify indication transfer: %v", err)
 	}
 	g.NgapLog.Tracef("Get pdu session modify indication transfer: %+v", pduSessionModifyIndicationTransfer)
 
 	// send ngap pdu session resource modify indication to AMF
-	pduSessionModifyIndication, err := getPDUSessionResourceModifyIndication(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), constant.PDU_SESSION_ID, pduSessionModifyIndicationTransfer)
+	pduSessionModifyIndication, err := getPDUSessionResourceModifyIndication(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), int64(session.id), pduSessionModifyIndicationTransfer)
 	if err != nil {
 		return fmt.Errorf("error get pdu session modify indication: %v", err)
 	}
@@ -872,41 +1045,98 @@ func (g *Gnb) processUePduSessionModifyIndication(ranUe *RanUe) error {
 
 	// wait dispatcher to receive ngap pdu session resource setup request from AMF
 
-	<-ranUe.GetPduSessionModifyIndicationCompleteChan()
+	select {
+	case <-ranUe.pduSessionModifyIndicationCompleteChan:
+	case <-ranUe.done:
+		return errors.New("UE released while waiting for PDU session modify")
+	}
 	g.NgapLog.Infof("UE %s PDU session modify indication completed", ranUe.GetMobileIdentityIMSI())
 	return nil
 }
 
-func (g *Gnb) processUeDeRegistration(ranUe *RanUe) error {
-	g.RanLog.Infoln("Waiting for UE to deregister")
-
-	// receive ue deregistration request from UE and send to AMF
-	ueDeRegistrationRequest := make([]byte, 1024)
-	n, err := ranUe.GetN1Conn().Read(ueDeRegistrationRequest)
-	if err != nil {
-		return fmt.Errorf("error reading from UE connection: %v", err)
+// The RAN transports opaque NAS on the active UE-associated NG connection.
+func (g *Gnb) forwardConnectedNAS(ctx context.Context, ranUe *RanUe) error {
+	conn := ranUe.GetN1Conn()
+	var buf [1024]byte
+	forwarded := false
+	for {
+		n, err := conn.Read(buf[:])
+		if err != nil {
+			if forwarded && errors.Is(err, io.EOF) {
+				// A UE may close after consuming Deregistration Accept,
+				// before the separately delivered AMF release command.
+				timer := time.NewTimer(3 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-ranUe.ueContextReleaseCompleteChan:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+			return fmt.Errorf("read connected UE NAS: %w", err)
+		}
+		if model.IsN1AttachmentPrefix(buf[:n]) {
+			return errInvalidSessionAttachment
+		}
+		raw, err := getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, buf[:n], g.gnbId)
+		if err == nil {
+			err = g.writeConnectedUplinkNAS(ranUe, raw)
+		}
+		if err != nil {
+			return fmt.Errorf("forward connected UE NAS: %w", err)
+		}
+		forwarded = true
 	}
-	g.RanLog.Tracef("Received %d bytes of UE deregistration request from UE: %+v", n, ueDeRegistrationRequest[:n])
-	g.RanLog.Tracef("Received %d bytes of UE deregistration request from UE", n)
+}
 
-	uplinkNasTransport, err := getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, ueDeRegistrationRequest[:n], g.gnbId)
-	if err != nil {
-		return fmt.Errorf("error get uplink nas transport: %v", err)
+// Drain an already-started uplink before acknowledging Context Release.
+func (g *Gnb) writeConnectedUplinkNAS(ranUe *RanUe, pdu []byte) error {
+	ranUe.releaseProcedureMu.Lock()
+	defer ranUe.releaseProcedureMu.Unlock()
+	if ranUe.releasingContext() {
+		return errUeContextReleased
 	}
-	g.NgapLog.Tracef("Get uplink NAS transport: %+v", uplinkNasTransport)
+	return g.writeNGAP(pdu)
+}
 
-	n, err = g.n2Conn.Write(uplinkNasTransport)
-	if err != nil {
-		return fmt.Errorf("error send uplink nas transport to AMF: %v", err)
+// A lost N1 connection cannot carry NAS Deregistration. Ask the AMF to
+// release the RAN context before retiring the session indexes and NGAP ID.
+func (g *Gnb) requestUeContextRelease(ctx context.Context, ranUe *RanUe) {
+	if ranUe.releasingContext() {
+		g.awaitUeContextRelease(ctx, ranUe)
+		return
 	}
-	g.NgapLog.Tracef("Sent %d bytes of uplink NAS transport to AMF", n)
-	g.NgapLog.Debugln("Send UE deregistration request to AMF")
-
-	// wait dispatcher to receive ue deregistration accept from AMF
-
-	<-ranUe.GetUeContextReleaseCompleteChan()
-	g.RanLog.Infoln("UE deregistration complete")
-	return nil
+	msg := message.UEContextReleaseRequest{
+		AMFUENGAPID: &ie.AMFUENGAPID{Value: ranUe.GetAmfUeId()},
+		RANUENGAPID: &ie.RANUENGAPID{Value: ranUe.GetRanUeId()},
+		Cause: &ie.Cause{Choice: &ie.CauseRadioNetwork{
+			Value: ie.CauseRadioNetworkPresentReleaseDueToNgranGeneratedReason,
+		}},
+	}
+	if ids := ranUe.n3ResourcesToDeactivate(); len(ids) > 0 {
+		msg.PDUSessionResourceListCxtRelReq = &ie.PDUSessionResourceListCxtRelReq{}
+		for _, id := range ids {
+			msg.PDUSessionResourceListCxtRelReq.List = append(msg.PDUSessionResourceListCxtRelReq.List, ie.PDUSessionResourceItemCxtRelReq{
+				PDUSessionID: &ie.PDUSessionID{Value: id},
+			})
+		}
+	}
+	raw, err := msg.MarshalBinary()
+	if err == nil {
+		err = g.writeNGAP(raw)
+	}
+	if err != nil {
+		g.NgapLog.Warnf("Could not request UE context release: %v", err)
+		return
+	}
+	select {
+	case <-ranUe.ueContextReleaseCompleteChan:
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		g.NgapLog.Warnf("Timed out releasing RAN UE %d", ranUe.GetRanUeId())
+	}
 }
 
 func (g *Gnb) xnPduSessionResourceSetupRequestTransfer(imsi string, ngapPduSessionResourceSetupRequestRaw []byte) (ie.QosFlowPerTNLInformationItem, error) {
@@ -918,6 +1148,7 @@ func (g *Gnb) xnPduSessionResourceSetupRequestTransfer(imsi string, ngapPduSessi
 	if err != nil {
 		return qosFlowPerTNLInformationItem, fmt.Errorf("error dial xn: %v", err)
 	}
+	defer func() { _ = xnConn.Close() }()
 	g.XnLog.Debugf("Dial XN at %s:%d", g.xnInterface.xnDialIp, g.xnInterface.xnDialPort)
 
 	xnPdu := NewXnPdu(imsi, ngapPduSessionResourceSetupRequestRaw)
@@ -956,10 +1187,6 @@ func (g *Gnb) xnPduSessionResourceSetupRequestTransfer(imsi string, ngapPduSessi
 	}
 	g.XnLog.Tracef("Get QoS Flow per TNL Information Item: %+v", qosFlowPerTNLInformationItem)
 
-	if err := xnConn.Close(); err != nil {
-		return qosFlowPerTNLInformationItem, fmt.Errorf("error close xn connection: %v", err)
-	}
-
 	g.XnLog.Infoln("XN PDU Session Resource Setup Request Transfer completed")
 	return qosFlowPerTNLInformationItem, nil
 }
@@ -971,6 +1198,7 @@ func (g *Gnb) xnPduSessionResourceModifyIndication(imsi string, ngapPduSessionRe
 	if err != nil {
 		return nil, fmt.Errorf("error dial xn: %v", err)
 	}
+	defer func() { _ = xnConn.Close() }()
 	g.XnLog.Debugf("Dial XN at %s:%d", g.xnInterface.xnDialIp, g.xnInterface.xnDialPort)
 
 	xnPdu := NewXnPdu(imsi, ngapPduSessionResourceModifyIndicationRaw)
@@ -1006,10 +1234,6 @@ func (g *Gnb) xnPduSessionResourceModifyIndication(imsi string, ngapPduSessionRe
 	g.XnLog.Tracef("Received XN PDU: %+v", xnPdu)
 	g.XnLog.Debugln("Receive XN PDU")
 
-	if err := xnConn.Close(); err != nil {
-		return xnPdu.Data, fmt.Errorf("error close xn connection: %v", err)
-	}
-
 	g.XnLog.Infoln("XN PDU Session Resource Modify Indication Transfer completed")
 	return xnPdu.Data, nil
 }
@@ -1021,6 +1245,7 @@ func (g *Gnb) xnPduSessionResourceModifyConfirm(imsi string, ngapPduSessionResou
 	if err != nil {
 		return nil, fmt.Errorf("error dial xn: %v", err)
 	}
+	defer func() { _ = xnConn.Close() }()
 	g.XnLog.Debugf("Dial XN at %s:%d", g.xnInterface.xnDialIp, g.xnInterface.xnDialPort)
 
 	xnPdu := NewXnPdu(imsi, ngapPduSessionResourceModifyConfirmRaw)
@@ -1046,10 +1271,6 @@ func (g *Gnb) xnPduSessionResourceModifyConfirm(imsi string, ngapPduSessionResou
 	}
 	g.XnLog.Tracef("Received %d bytes of NGAP PDU Session Resource Modify Confirm Response from XN", n)
 	g.XnLog.Debugln("Receive NGAP PDU Session Resource Modify Confirm Response from XN")
-
-	if err := xnConn.Close(); err != nil {
-		return nil, fmt.Errorf("error close xn connection: %v", err)
-	}
 
 	g.XnLog.Infoln("XN PDU Session Resource Modify Confirm completed")
 	return nil, nil

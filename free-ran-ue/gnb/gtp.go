@@ -84,8 +84,11 @@ func forwardGtpPacketToN3Conn(ctx context.Context, n3Conn *net.UDPConn, gtpChann
 		case packet := <-gtpChannel:
 			n, err := n3Conn.Write(packet)
 			if err != nil {
-				gnbLogger.GtpLog.Errorf("Error writing GTP packet to N3 connection: %v", err)
-				return
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				gnbLogger.GtpLog.Warnf("Error writing GTP packet to N3 connection: %v", err)
+				continue
 			}
 			gnbLogger.GtpLog.Tracef("Forwarded %d bytes of GTP packet to N3 connection", n)
 			gnbLogger.GtpLog.Debugln("Forwarded GTP packet to N3 connection")
@@ -94,7 +97,7 @@ func forwardGtpPacketToN3Conn(ctx context.Context, n3Conn *net.UDPConn, gtpChann
 }
 
 // receive GTP packet from N3 connection and forward to UE according to the GTP header's TEID
-func receiveGtpPacketFromN3Conn(ctx context.Context, n3Conn *net.UDPConn, ranDataPlaneServer *net.UDPConn, gnbLogger *logger.GnbLogger, dlTeidToUe *sync.Map) {
+func receiveGtpPacketFromN3Conn(n3Conn *net.UDPConn, gnbLogger *logger.GnbLogger, dataPlaneByTEID *sync.Map) {
 	buffer := make([]byte, 4096)
 	for {
 		n, err := n3Conn.Read(buffer)
@@ -116,12 +119,12 @@ func receiveGtpPacketFromN3Conn(ctx context.Context, n3Conn *net.UDPConn, ranDat
 
 		tmp := make([]byte, n)
 		copy(tmp, buffer[:n])
-		forwardPacketToUe(tmp, ranDataPlaneServer, dlTeidToUe, gnbLogger)
+		forwardPacketToUe(tmp, dataPlaneByTEID, gnbLogger)
 	}
 }
 
 // format GTP packet and write to gtpChannel
-func formatGtpPacketAndWriteToGtpChannel(teid []byte, packet []byte, gtpChannel chan []byte, gnbLogger *logger.GnbLogger) {
+func formatGtpPacketAndWriteToGtpChannel(ctx context.Context, teid []byte, packet []byte, gtpChannel chan []byte, gnbLogger *logger.GnbLogger) {
 	gtpHeader := make([]byte, 12)
 
 	gtpHeader[0] = 0x32
@@ -133,13 +136,17 @@ func formatGtpPacketAndWriteToGtpChannel(teid []byte, packet []byte, gtpChannel 
 	gtpPacket := append(gtpHeader, packet...)
 	gnbLogger.GtpLog.Tracef("Formatted GTP packet: %+v", gtpPacket)
 
-	gtpChannel <- gtpPacket
+	select {
+	case gtpChannel <- gtpPacket:
+	case <-ctx.Done():
+		return
+	}
 	gnbLogger.GtpLog.Tracef("Wrote %d bytes of GTP packet to gtpChannel", len(gtpPacket))
 	gnbLogger.GtpLog.Debugln("Wrote GTP packet to gtpChannel")
 }
 
 // forward packet to UE according to the GTP header's TEID
-func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeidToUe *sync.Map, gnbLogger *logger.GnbLogger) {
+func forwardPacketToUe(gtpPacket []byte, dataPlaneByTEID *sync.Map, gnbLogger *logger.GnbLogger) {
 	teid, payload, err := parseGtpPacket(gtpPacket)
 	if err != nil {
 		gnbLogger.GtpLog.Warnf("Error parsing GTP packet: %v", err)
@@ -147,42 +154,25 @@ func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeid
 	}
 	gnbLogger.GtpLog.Tracef("Parsed GTP packet: TEID: %s, Payload: %+v", teid, payload)
 
-	ue, exists := dlTeidToUe.Load(teid)
+	target, exists := dataPlaneByTEID.Load(teid)
 	if !exists {
-		gnbLogger.GtpLog.Warnf("No UE found for DL TEID: %s", teid)
+		gnbLogger.GtpLog.Warnf("No session found for DL TEID: %s", teid)
 		return
 	}
-
-	switch u := ue.(type) {
-	case *RanUe:
-		gnbLogger.GtpLog.Debugf("Loaded UE %s for DL TEID: %s", u.GetMobileIdentityIMSI(), teid)
-		dataPlaneAddress := u.GetDataPlaneAddress()
-		if dataPlaneAddress == nil {
-			gnbLogger.GtpLog.Warnf("RAN UE %s data plane address not set yet, dropping packet", u.GetMobileIdentityIMSI())
-			return
-		}
-		n, err := ranDataPlaneServer.WriteToUDP(payload, dataPlaneAddress)
-		if err != nil {
-			gnbLogger.GtpLog.Warnf("Error writing GTP packet to RAN UE: %v", err)
-			return
-		}
-		gnbLogger.GtpLog.Tracef("Forwarded %d bytes of GTP packet to RAN UE", n)
-		gnbLogger.GtpLog.Debugln("Forwarded GTP packet to RAN UE")
-	case *XnUe:
-		gnbLogger.GtpLog.Debugf("Loaded UE %s for DL TEID: %s", u.GetIMSI(), teid)
-		dataPlaneAddress := u.GetDataPlaneAddress()
-		if dataPlaneAddress == nil {
-			gnbLogger.GtpLog.Warnf("XN UE %s data plane address not set yet, dropping packet", u.GetIMSI())
-			return
-		}
-		n, err := ranDataPlaneServer.WriteToUDP(payload, dataPlaneAddress)
-		if err != nil {
-			gnbLogger.GtpLog.Warnf("Error writing GTP packet to XN UE: %v", err)
-			return
-		}
-		gnbLogger.GtpLog.Tracef("Forwarded %d bytes of GTP packet to XN UE", n)
-		gnbLogger.GtpLog.Debugln("Forwarded GTP packet to XN UE")
+	plane := target.(dataPlaneContext).dataPlane()
+	plane.mu.RLock()
+	peer, listener, closed := plane.dataPlaneAddress, plane.listener, plane.closed
+	plane.mu.RUnlock()
+	if peer == nil || closed || listener == nil {
+		gnbLogger.GtpLog.Debugf("No active UDP peer for DL TEID %s", teid)
+		return
 	}
+	n, err := listener.WriteToUDP(payload, peer)
+	if err != nil {
+		gnbLogger.GtpLog.Warnf("Error writing GTP payload to UE: %v", err)
+		return
+	}
+	gnbLogger.GtpLog.Tracef("Forwarded %d bytes to UE for DL TEID %s", n, teid)
 }
 
 // parse GTP packet, will return the TEID and payload

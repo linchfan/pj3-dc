@@ -1,53 +1,19 @@
 package gnb
 
-import (
-	"net"
-)
+import "net"
 
 type XnUe struct {
+	ranDataPlane
 	imsi string
-
-	ulTeid []byte
-	dlTeid []byte
-
-	dataPlaneAddress *net.UDPAddr
 }
 
-func NewXnUe(imsi string, dlTeid []byte, dataPlaneAddress *net.UDPAddr) *XnUe {
+func NewXnUe(imsi string, dlTeid []byte, listener *net.UDPConn) *XnUe {
 	return &XnUe{
-		imsi: imsi,
-
-		ulTeid: []byte{},
-		dlTeid: dlTeid,
-
-		dataPlaneAddress: dataPlaneAddress,
+		ranDataPlane: ranDataPlane{dlTeid: dlTeid, listener: listener},
+		imsi:         imsi,
 	}
-}
-
-func (x *XnUe) Release(teidGenerator *TeidGenerator) {
-	teidGenerator.ReleaseTeid(x.dlTeid)
 }
 
 func (x *XnUe) GetIMSI() string {
 	return x.imsi
-}
-
-func (x *XnUe) GetUlTeid() []byte {
-	return x.ulTeid
-}
-
-func (x *XnUe) GetDlTeid() []byte {
-	return x.dlTeid
-}
-
-func (x *XnUe) GetDataPlaneAddress() *net.UDPAddr {
-	return x.dataPlaneAddress
-}
-
-func (x *XnUe) SetUlTeid(ulTeid []byte) {
-	x.ulTeid = ulTeid
-}
-
-func (x *XnUe) SetDataPlaneAddress(dataPlaneAddress *net.UDPAddr) {
-	x.dataPlaneAddress = dataPlaneAddress
 }
